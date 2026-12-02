@@ -232,3 +232,29 @@ Repository secret: `DOCKERHUB_TOKEN` with Read & Write permissions.
 Backend and agent have independent unit tests; neither service requires the other checkout for CI.
 
 Go checks use Go 1.27.3, module verification/tidy, gofmt, vet, golangci-lint v2.15.0, unit/race tests and production builds. CI uses Ubuntu 26.04; Actions are pinned to reviewed release commits. Dependabot checks Go, Actions and Docker weekly. PR image validation never publishes; publication remains gated on the existing checks.
+
+<a id="nginx-bridge"></a>
+
+## Диагностика моста NGINX (агент 1.9+)
+
+1. Обновите backend, панель и сетевые чекеры. На чекере укажите стабильный `AGENT_ID`, по которому узнаете сеть пользователя. Для проверки входа должен быть включён прямой маршрут чекера.
+2. Запустите ещё один экземпляр агента на хосте NGINX с теми же `CONTROL_PLANE_URL` и `AGENT_TOKEN`, уникальным `AGENT_ID` (например, `bridge-msk-01`) и **`AGENT_ROLE=bridge`**. Укажите роль до первого запуска. Такой агент опрашивает отдельную очередь. Разместите его с тем же исходящим маршрутом к серверу, которым пользуется NGINX. Если NGINX использует отдельный network namespace или policy routing, обеспечьте тот же маршрут для агента.
+3. В карточке узла откройте **Настроить диагностику**. Укажите ID агента моста, входной порт NGINX и публичный IPv4 с портом конечного сервера из `proxy_pass`. Сохраните. Интервал берётся из настроек пула. **Проверить сейчас** ставит участки в очередь вместе с обычной проверкой пула. Индикатор выполнения этого действия отслеживает сквозные проверки.
+4. Для VLESS/XHTTP по TCP используется установление соединения с рабочим портом на каждом участке. Сквозная проверка отдельно проверяет профиль и HTTPS-запрос через туннель.
+
+При раскатке через Ansible сохраните действующий ключ backend в Ansible Vault один раз. На всех мостах используйте один шаблон `.env.j2` и стабильные имена хостов в inventory.
+
+```jinja2
+CONTROL_PLANE_URL={{ dns_guard_url }}
+AGENT_TOKEN={{ vault_dns_guard_agent_token }}
+AGENT_ROLE=bridge
+AGENT_ID=bridge-{{ inventory_hostname }}
+```
+
+### Hysteria2 по UDP
+
+На входе NGINX должен сам отвечать на диагностическую датаграмму. Пример для **того же UDP-порта**, что используют клиенты, находится в [конфигурации stream](examples/nginx/hysteria-stream.conf) и [модуле njs](examples/nginx/bridge.js). Нужны модули NGINX stream и stream-js. Перенесите `bridge.js` по пути из `js_import`, укажите исходящие IP сетевых чекеров в `geo`, используйте существующий upstream и интегрируйте `js_preread` и выбор назначения в действующий `server`. Сохраните его параметры пересылки. Перед перезагрузкой проверьте конфигурацию через `nginx -t`. На контрольную датаграмму с разрешённого адреса отвечает локальный обработчик. Обычные пакеты передаются штатному upstream.
+
+На втором участке агент моста отправляет на рабочий UDP-порт сервера запрос согласования версии QUIC и проверяет идентификаторы соединения в ответе. Для Salamander используется пароль обфускации из сохранённого Hysteria2-профиля пула. Таймаут означает отсутствие ответа на эту пробу. При отключённом на сервере согласовании версий этот участок может показывать таймаут при успешной сквозной проверке.
+
+Документация протоколов и модулей: [NGINX stream-js](https://nginx.org/en/docs/stream/ngx_stream_js_module.html#js_preread), [QUIC Version Negotiation](https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2.1), [Hysteria2](https://v2.hysteria.network/docs/developers/Protocol/).

@@ -19,7 +19,7 @@ import (
 	"unicode/utf8"
 )
 
-const Version = "1.8.0"
+const Version = "1.9.0"
 const MaxJobs = 4
 const HeartbeatPath = "/tmp/dns-guard-agent-heartbeat"
 
@@ -236,6 +236,7 @@ func DecodeJobs(raw json.RawMessage) ([]Job, error) {
 }
 
 type Settings struct {
+	Role              string
 	ControlPlaneURL   string
 	Token             string
 	AgentID           string
@@ -273,6 +274,9 @@ func (s Settings) Validate() error {
 	if _, err := ParseURL(s.ControlPlaneURL, s.AllowInsecureHTTP, true); err != nil {
 		return err
 	}
+	if !oneOf(s.Role, "", "checker", "bridge") {
+		return ErrInvalidSettings
+	}
 	if utf8.RuneCountInString(s.Token) < 32 || !bounded(s.Token, 8192) || strings.IndexFunc(s.Token, unicode.IsSpace) >= 0 || !agentIDPattern.MatchString(s.AgentID) || !filepath.IsAbs(s.XrayBin) {
 		return ErrInvalidSettings
 	}
@@ -292,7 +296,7 @@ func (s Settings) Validate() error {
 func SettingsFromEnv() (Settings, error) {
 	s := DefaultSettings()
 	s.ControlPlaneURL, s.Token = os.Getenv("CONTROL_PLANE_URL"), os.Getenv("AGENT_TOKEN")
-	for name, target := range map[string]*string{"AGENT_ID": &s.AgentID, "XRAY_BIN": &s.XrayBin} {
+	for name, target := range map[string]*string{"AGENT_ROLE": &s.Role, "AGENT_ID": &s.AgentID, "XRAY_BIN": &s.XrayBin} {
 		if value, ok := os.LookupEnv(name); ok {
 			*target = value
 		}

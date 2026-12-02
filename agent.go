@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -36,6 +37,7 @@ type Agent struct {
 	LogReason       func(string)
 	tunnelTLSConfig *tls.Config
 	panel           panelConnection
+	bridgeWorkers   sync.WaitGroup
 }
 
 func New(settings Settings) (*Agent, error) {
@@ -50,6 +52,9 @@ func New(settings Settings) (*Agent, error) {
 
 func (a *Agent) Cycle(ctx context.Context) (time.Duration, error) {
 	healthy := a.CheckControls(ctx)
+	if a.Settings.Role == "bridge" {
+		return a.bridgeCycle(ctx, healthy)
+	}
 	poll := map[string]any{"agent_id": a.Settings.AgentID, "version": Version, "control_ok": healthy, "control_error": nil}
 	if !healthy {
 		poll["control_error"] = "control_unreachable"
@@ -70,6 +75,13 @@ func (a *Agent) Cycle(ctx context.Context) (time.Duration, error) {
 				delay = 0
 			}
 		}
+	}
+	if raw, ok := response["bridge_jobs"]; ok && healthy {
+		a.bridgeWorkers.Go(func() {
+			if err := a.runBridgeJobs(ctx, "ingress", raw); err != nil && ctx.Err() == nil {
+				a.LogReason("bridge_report_failed")
+			}
+		})
 	}
 	if raw, ok := response["proxy_test"]; ok {
 		done := make(chan error, 1)
@@ -154,6 +166,7 @@ func (a *Agent) Cycle(ctx context.Context) (time.Duration, error) {
 
 func (a *Agent) Run(ctx context.Context) {
 	defer a.panel.closeIdle()
+	defer a.bridgeWorkers.Wait()
 	for ctx.Err() == nil {
 		delay, err := a.Cycle(ctx)
 		if err != nil {

@@ -5,7 +5,8 @@ ENV GOTOOLCHAIN=local
 WORKDIR /src
 # The runtime and official Xray release are deliberately AMD64 only.
 RUN test "$TARGETARCH" = amd64 || (echo 'Only linux/amd64 images are supported' >&2; exit 1)
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
 
 # Downloading the reviewed release depends only on the downloader and version.
 # Worker source changes must not download Xray again.
