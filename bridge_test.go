@@ -1,0 +1,113 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestBridgeUDPRequiresMatchingReply(t *testing.T) {
+	for _, sample := range []struct {
+		name, leg, password, want string
+		corrupt                   bool
+	}{
+		{"nginx", "ingress", "", "ok", false}, {"wrong nginx reply", "ingress", "", "unexpected_reply", true},
+		{"quic", "upstream", "", "ok", false}, {"salamander", "upstream", "key", "ok", false},
+		{"wrong connection id", "upstream", "key", "unexpected_reply", true},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sock.Close()
+			done := make(chan error, 1)
+			go func() {
+				buf := make([]byte, 1500)
+				n, peer, err := sock.ReadFromUDP(buf)
+				if err != nil {
+					done <- err
+					return
+				}
+				packet := buf[:n]
+				reply := []byte(nginxUDPReply)
+				if sample.leg == "ingress" {
+					if n != 32 || !bytes.HasPrefix(packet, []byte("DNSGuard-Ingress/1 ")) || sample.corrupt {
+						reply = []byte("wrong reply")
+					}
+				} else {
+					if sample.password != "" {
+						salamanderXOR(packet[8:], sample.password, packet[:8])
+						packet = packet[8:]
+					}
+					reply = make([]byte, 27)
+					reply[0], reply[5], reply[14] = 0x80, 8, 8
+					copy(reply[6:14], packet[15:23])
+					copy(reply[15:23], packet[6:14])
+					binary.BigEndian.PutUint32(reply[23:], 1)
+					if sample.corrupt {
+						reply[6] ^= 1
+					}
+					if sample.password != "" {
+						salt := []byte("12345678")
+						salamanderXOR(reply, sample.password, salt)
+						reply = append(salt, reply...)
+					}
+				}
+				_, err = sock.WriteToUDP(reply, peer)
+				done <- err
+			}()
+			job := bridgeJob{IP: "127.0.0.1", Port: sock.LocalAddr().(*net.UDPAddr).Port, Transport: "udp", ObfsPassword: sample.password}
+			if got := probeBridge(context.Background(), sample.leg, job); got != sample.want {
+				t.Fatalf("got %s, want %s", got, sample.want)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestSalamanderKeyDerivation(t *testing.T) {
+	// Generated independently with hashlib.blake2b(b"key12345678",digest_size=32).
+	p := make([]byte, 32)
+	salamanderXOR(p, "key", []byte("12345678"))
+	if hex.EncodeToString(p) != "5d5b440e58514d74186d12702ba970a8fcf892501b48cda399b878908c9cf258" {
+		t.Fatal("incorrect Salamander wire mask")
+	}
+}
+
+func TestBridgeRolePollsOnlyItsDiagnosticQueue(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/bridge/poll" || r.Method != "POST" {
+			t.Errorf("unexpected endpoint %s", r.URL.Path)
+		}
+		var poll struct {
+			AgentID   string `json:"agent_id"`
+			ControlOK bool   `json:"control_ok"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&poll); err != nil || poll.AgentID != "edge" || !poll.ControlOK {
+			t.Error("wrong bridge poll", err)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"jobs": []bridgeJob{}})
+	}))
+	defer server.Close()
+	settings := sampleSettings()
+	settings.Role, settings.AgentID, settings.ControlPlaneURL, settings.AllowInsecureHTTP = "bridge", "edge", server.URL, true
+	a, err := New(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.HeartbeatFile = t.TempDir() + "/heartbeat"
+	a.CheckControls = func(context.Context) bool { return true }
+	if _, err = a.Cycle(context.Background()); err != nil || !Healthy(a.HeartbeatFile, time.Now()) {
+		t.Fatal("bridge poll or heartbeat failed", err)
+	}
+}
