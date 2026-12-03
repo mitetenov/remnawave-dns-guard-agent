@@ -240,18 +240,50 @@ func (c *DirectClient) request(ctx context.Context, client *http.Client, rawURL,
 }
 
 func (a *Agent) controlHealth(ctx context.Context) bool {
+	return firstHealthyControl(ctx, a.Settings.ControlURLs, func(ctx context.Context, value string) bool {
+		_, healthy, err := a.Client.Request(ctx, value, "GET", nil, "", false)
+		return healthy && err == nil
+	})
+}
+
+func firstHealthyControl(ctx context.Context, urls []string, check func(context.Context, string) bool) bool {
 	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	defer cancel()
-	results := make(chan bool, len(a.Settings.ControlURLs))
-	for _, value := range a.Settings.ControlURLs {
-		go func(value string) {
-			_, healthy, err := a.Client.Request(ctx, value, "GET", nil, "", false)
-			results <- healthy && err == nil
-		}(value)
+	switch len(urls) {
+	case 0:
+		return false
+	case 1:
+		return check(ctx, urls[0])
 	}
-	for range a.Settings.ControlURLs {
-		if <-results {
+
+	results := make(chan bool, len(urls))
+	go func() { results <- check(ctx, urls[0]) }()
+	remaining := len(urls)
+	// Give the preferred endpoint a head start. A fast failure releases the
+	// backups immediately; a slow primary remains eligible to win the race.
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case healthy := <-results:
+		if healthy {
 			return true
+		}
+		remaining--
+	case <-timer.C:
+	}
+	for _, value := range urls[1:] {
+		go func() { results <- check(ctx, value) }()
+	}
+	for range remaining {
+		select {
+		case <-ctx.Done():
+			return false
+		case healthy := <-results:
+			if healthy {
+				return true
+			}
 		}
 	}
 	return false

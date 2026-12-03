@@ -8,7 +8,7 @@ The [frontend](https://github.com/mitetenov/remnawave-dns-guard-frontend) is mai
 
 ## Run with Docker Hub images
 
-For a new installation, download only `docker-compose.yaml` and `.env`:
+For a new checker, download `docker-compose.yaml` and `.env`. For a bridge, also follow the [NGINX bridge setup](#nginx-bridge) before starting Compose.
 
 ```sh
 umask 077
@@ -71,8 +71,10 @@ verification and SNI. No redirects are followed, and bearer tokens are sent
 only to the configured backend.
 
 Direct-route batches check direct controls before polling and again before
-posting results. At least one control must return 2xx/3xx. If this connection
-goes unhealthy, direct results are skipped; independent SOCKS5 results remain
+posting results. The first URL in `CONTROL_URLS` is preferred. If it fails or
+takes longer than 150 ms, the agent starts the remaining requests in parallel.
+The first 2xx/3xx response confirms connectivity and cancels outstanding
+requests. If this connection goes unhealthy, direct results are skipped; independent SOCKS5 results remain
 usable. SOCKS5 health checks apply only to that route. If neither route has
 valid evidence, the result is inconclusive rather than a target failure. Target
 results are never submitted based solely on a tunnel-independent TCP connection.
@@ -243,11 +245,23 @@ Go checks use Go 1.27.3, module verification/tidy, gofmt, vet, golangci-lint v2.
 3. В карточке узла откройте **Настроить диагностику**. Укажите ID агента моста, входной порт NGINX и публичный IPv4 с портом конечного сервера из `proxy_pass`. Сохраните. Интервал берётся из настроек пула. **Проверить сейчас** ставит участки в очередь вместе с обычной проверкой пула. Индикатор выполнения этого действия отслеживает сквозные проверки.
 4. Для VLESS/XHTTP по TCP используется установление соединения с рабочим портом на каждом участке. Сквозная проверка отдельно проверяет профиль и HTTPS-запрос через туннель.
 
+Для моста скачайте `docker-compose.bridge.yaml` рядом с основным `docker-compose.yaml` и добавьте строку `COMPOSE_FILE=docker-compose.bridge.yaml` в существующий `.env`. После этого обычные команды Compose запускают один сервис `agent` в роли `bridge` с лимитами **0,5 CPU и 64 МиБ**. Для чекеров основной файл задаёт 2 CPU и 512 МиБ.
+
+```sh
+curl -fsSLo docker-compose.bridge.yaml https://raw.githubusercontent.com/mitetenov/remnawave-dns-guard-agent/main/docker-compose.bridge.yaml
+docker compose config --quiet
+docker compose pull
+docker compose up -d
+```
+
+Агент 1.11+ отправляет до четырёх результатов диагностики одним запросом, если backend объявил поддержку в ответе на опрос. С более ранним backend агент продолжает отправлять результаты по одному.
+
 При раскатке через Ansible сохраните действующий ключ backend в Ansible Vault один раз. На всех мостах используйте один шаблон `.env.j2` и стабильные имена хостов в inventory.
 
 ```jinja2
 CONTROL_PLANE_URL={{ dns_guard_url }}
 AGENT_TOKEN={{ vault_dns_guard_agent_token }}
+COMPOSE_FILE=docker-compose.bridge.yaml
 AGENT_ROLE=bridge
 AGENT_ID=bridge-{{ inventory_hostname }}
 ```

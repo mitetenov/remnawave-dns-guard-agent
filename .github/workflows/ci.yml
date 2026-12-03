@@ -59,6 +59,9 @@ jobs:
           ALLOW_INSECURE_HTTP=false
           EOF
           docker compose config --quiet
+          docker compose config --format json | jq -e '.services.agent | (.cpus | tonumber) == 2 and (.mem_limit | tonumber) == 536870912'
+          echo 'COMPOSE_FILE=docker-compose.bridge.yaml' >> .env
+          docker compose config --format json | jq -e '(.services | keys) == ["agent"] and (.services.agent | .environment.AGENT_ROLE == "bridge" and (.cpus | tonumber) == 0.5 and (.mem_limit | tonumber) == 67108864)'
 
   image-check:
     timeout-minutes: 15
@@ -77,6 +80,8 @@ jobs:
           cache-to: type=gha,mode=max,scope=agent
       - name: Require AMD64 image
         run: test "$(docker image inspect dns-guard-agent:ci --format '{{.Architecture}}')" = amd64
+      - name: Start the bridge with its Compose resource limits
+        run: python3 .github/smoke_bridge.py
 
   publish:
     timeout-minutes: 15

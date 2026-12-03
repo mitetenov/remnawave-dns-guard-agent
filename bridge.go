@@ -26,6 +26,12 @@ type bridgeJob struct {
 	ObfsPassword string `json:"obfs_password,omitempty"`
 }
 
+type bridgeObservation struct {
+	JobID  string `json:"job_id"`
+	Leg    string `json:"leg"`
+	Reason string `json:"reason"`
+}
+
 func (a *Agent) bridgeCycle(ctx context.Context, healthy bool) (time.Duration, error) {
 	response, err := a.api(ctx, "/api/bridge/poll", map[string]any{"agent_id": a.Settings.AgentID, "control_ok": healthy})
 	if err != nil {
@@ -34,10 +40,10 @@ func (a *Agent) bridgeCycle(ctx context.Context, healthy bool) (time.Duration, e
 	if err = writeHeartbeat(a.HeartbeatFile, time.Now()); err != nil {
 		return 0, err
 	}
-	return 10 * time.Second, a.runBridgeJobs(ctx, "upstream", response["jobs"])
+	return 10 * time.Second, a.runBridgeJobs(ctx, "upstream", response["jobs"], string(response["bridge_batch_results"]) == "true")
 }
 
-func (a *Agent) runBridgeJobs(ctx context.Context, leg string, raw json.RawMessage) error {
+func (a *Agent) runBridgeJobs(ctx context.Context, leg string, raw json.RawMessage, batch bool) error {
 	var jobs []bridgeJob
 	if strictJSON(raw, &jobs) != nil || jobs == nil || len(jobs) > MaxJobs {
 		return ErrBackendProtocol
@@ -59,25 +65,42 @@ func (a *Agent) runBridgeJobs(ctx context.Context, leg string, raw json.RawMessa
 			return ErrBackendProtocol
 		}
 	}
-	type observation struct{ id, leg, reason string }
-	results := make(chan observation, len(jobs))
+	results := make(chan bridgeObservation, len(jobs))
 	for _, job := range jobs {
-		go func() { results <- observation{job.ID, job.Leg, probeBridge(ctx, job.Leg, job)} }()
+		go func() {
+			results <- bridgeObservation{JobID: job.ID, Leg: job.Leg, Reason: probeBridge(ctx, job.Leg, job)}
+		}()
 	}
-	observations := make([]observation, 0, len(jobs))
+	observations := make([]bridgeObservation, 0, len(jobs))
 	for range jobs {
 		observations = append(observations, <-results)
 	}
-	healthy := a.CheckControls(ctx)
+	if !a.CheckControls(ctx) {
+		for i := range observations {
+			observations[i].Reason = "control_unhealthy"
+		}
+	}
+	return a.reportBridgeObservations(ctx, observations, batch)
+}
+
+func (a *Agent) reportBridgeObservations(ctx context.Context, observations []bridgeObservation, batch bool) error {
+	if batch {
+		response, err := a.api(ctx, "/api/bridge/results", map[string]any{"agent_id": a.Settings.AgentID, "results": observations})
+		if err != nil {
+			return err
+		}
+		var accepted *int
+		if json.Unmarshal(response["accepted"], &accepted) != nil || accepted == nil || *accepted < 0 || *accepted > len(observations) {
+			return ErrBackendProtocol
+		}
+		return nil
+	}
 	var reportErr error
 	for _, result := range observations {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !healthy {
-			result.reason = "control_unhealthy"
-		}
-		_, err := a.api(ctx, "/api/bridge/result", map[string]any{"agent_id": a.Settings.AgentID, "leg": result.leg, "job_id": result.id, "reason": result.reason})
+		_, err := a.api(ctx, "/api/bridge/result", map[string]any{"agent_id": a.Settings.AgentID, "leg": result.Leg, "job_id": result.JobID, "reason": result.Reason})
 		if err != nil {
 			reportErr = err
 		}

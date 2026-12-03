@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -69,6 +70,55 @@ func TestLateLosingConnectionIsClosed(t *testing.T) {
 	latePeer.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := latePeer.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatal("late losing connection leaked", err)
+	}
+}
+
+func TestControlFallbackScheduling(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		primaryDelay time.Duration
+		primaryOK    bool
+		backupOK     bool
+		wantAt       time.Duration
+		wantBackups  int
+	}{
+		{"fast success", 10 * time.Millisecond, true, false, 10 * time.Millisecond, 0},
+		{"fast failure", 10 * time.Millisecond, false, true, 10 * time.Millisecond, 3},
+		{"all failed", 10 * time.Millisecond, false, false, 10 * time.Millisecond, 3},
+		{"slow primary canceled", time.Second, false, true, 150 * time.Millisecond, 3},
+		{"slow primary still wins", 200 * time.Millisecond, true, false, 200 * time.Millisecond, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				backups := make(chan time.Duration, 3)
+				ok := firstHealthyControl(t.Context(), []string{"primary", "b", "c", "d"}, func(ctx context.Context, endpoint string) bool {
+					if endpoint != "primary" {
+						backups <- time.Since(start)
+						return tc.backupOK
+					}
+					select {
+					case <-ctx.Done():
+						return false
+					case <-time.After(tc.primaryDelay):
+						return tc.primaryOK
+					}
+				})
+				synctest.Wait()
+				if ok != (tc.primaryOK || tc.backupOK) || time.Since(start) != tc.wantAt {
+					t.Fatalf("healthy=%v after %s", ok, time.Since(start))
+				}
+				if len(backups) != tc.wantBackups {
+					t.Fatalf("unexpected backup count %d", len(backups))
+				}
+				close(backups)
+				for elapsed := range backups {
+					if elapsed != min(tc.primaryDelay, 150*time.Millisecond) {
+						t.Fatalf("backup started after %s", elapsed)
+					}
+				}
+			})
+		})
 	}
 }
 
