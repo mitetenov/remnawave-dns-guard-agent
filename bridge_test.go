@@ -20,6 +20,8 @@ func TestBridgeUDPRequiresMatchingReply(t *testing.T) {
 	}{
 		{"nginx", "ingress", "", "ok", false}, {"wrong nginx reply", "ingress", "", "unexpected_reply", true},
 		{"quic", "upstream", "", "ok", false}, {"salamander", "upstream", "key", "ok", false},
+		{"direct node", "direct_node", "", "ok", false}, {"direct node obfuscated", "direct_node", "key", "ok", false},
+		{"direct node wrong response", "direct_node", "", "unexpected_reply", true},
 		{"wrong connection id", "upstream", "key", "unexpected_reply", true},
 	} {
 		t.Run(sample.name, func(t *testing.T) {
@@ -109,5 +111,19 @@ func TestBridgeRolePollsOnlyItsDiagnosticQueue(t *testing.T) {
 	a.CheckControls = func(context.Context) bool { return true }
 	if _, err = a.Cycle(context.Background()); err != nil || !Healthy(a.HeartbeatFile, time.Now()) {
 		t.Fatal("bridge poll or heartbeat failed", err)
+	}
+}
+
+func TestBridgeWorkerRejectsMismatchedLeg(t *testing.T) {
+	for _, tc := range []struct{ roleLeg, jobLeg string }{
+		{"upstream", "direct_node"}, {"ingress", "upstream"}, {"ingress", "unknown"},
+	} {
+		raw, err := json.Marshal([]bridgeJob{{ID: "job", IP: "8.8.8.8", Port: 443, Transport: "tcp", Leg: tc.jobLeg}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := (&Agent{}).runBridgeJobs(context.Background(), tc.roleLeg, raw); got != ErrBackendProtocol {
+			t.Fatalf("%+v: %v", tc, got)
+		}
 	}
 }
