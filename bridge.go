@@ -19,6 +19,7 @@ const nginxUDPReply = "dns-guard-ingress-v1"
 
 type bridgeJob struct {
 	ID           string `json:"job_id"`
+	Leg          string `json:"leg,omitempty"`
 	IP           string `json:"ip"`
 	Port         int    `json:"port"`
 	Transport    string `json:"transport"`
@@ -44,18 +45,24 @@ func (a *Agent) runBridgeJobs(ctx context.Context, leg string, raw json.RawMessa
 	if len(jobs) == 0 {
 		return nil
 	}
-	for _, job := range jobs {
+	for i := range jobs {
+		job := &jobs[i]
+		if job.Leg == "" {
+			job.Leg = leg
+		} else if leg != "ingress" || job.Leg != "direct_node" {
+			return ErrBackendProtocol
+		}
 		ip, err := netip.ParseAddr(job.IP)
 		if err != nil || !ip.Is4() || !PublicAddress(ip) || !identifierPattern.MatchString(job.ID) ||
 			job.Port < 1 || job.Port > 65535 || !oneOf(job.Transport, "tcp", "udp") || !bounded(job.ObfsPassword, 2048) ||
-			job.ObfsPassword != "" && (job.Transport != "udp" || leg != "upstream") {
+			job.ObfsPassword != "" && (job.Transport != "udp" || job.Leg == "ingress") {
 			return ErrBackendProtocol
 		}
 	}
-	type observation struct{ id, reason string }
+	type observation struct{ id, leg, reason string }
 	results := make(chan observation, len(jobs))
 	for _, job := range jobs {
-		go func() { results <- observation{job.ID, probeBridge(ctx, leg, job)} }()
+		go func() { results <- observation{job.ID, job.Leg, probeBridge(ctx, job.Leg, job)} }()
 	}
 	observations := make([]observation, 0, len(jobs))
 	for range jobs {
@@ -70,7 +77,7 @@ func (a *Agent) runBridgeJobs(ctx context.Context, leg string, raw json.RawMessa
 		if !healthy {
 			result.reason = "control_unhealthy"
 		}
-		_, err := a.api(ctx, "/api/bridge/result", map[string]any{"agent_id": a.Settings.AgentID, "leg": leg, "job_id": result.id, "reason": result.reason})
+		_, err := a.api(ctx, "/api/bridge/result", map[string]any{"agent_id": a.Settings.AgentID, "leg": result.leg, "job_id": result.id, "reason": result.reason})
 		if err != nil {
 			reportErr = err
 		}
