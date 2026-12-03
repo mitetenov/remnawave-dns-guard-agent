@@ -1,0 +1,11 @@
+name: remnawave-dns-guard-agent
+
+services:
+  agent:
+    extends:
+      file: docker-compose.yaml
+      service: agent
+    environment:
+      AGENT_ROLE: bridge
+    cpus: "0.5"
+    mem_limit: 64m

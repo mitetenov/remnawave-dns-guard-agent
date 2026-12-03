@@ -78,7 +78,7 @@ func (a *Agent) Cycle(ctx context.Context) (time.Duration, error) {
 	}
 	if raw, ok := response["bridge_jobs"]; ok && healthy {
 		a.bridgeWorkers.Go(func() {
-			if err := a.runBridgeJobs(ctx, "ingress", raw); err != nil && ctx.Err() == nil {
+			if err := a.runBridgeJobs(ctx, "ingress", raw, string(response["bridge_batch_results"]) == "true"); err != nil && ctx.Err() == nil {
 				a.LogReason("bridge_report_failed")
 			}
 		})

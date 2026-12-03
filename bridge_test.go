@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 )
@@ -114,6 +115,64 @@ func TestBridgeRolePollsOnlyItsDiagnosticQueue(t *testing.T) {
 	}
 }
 
+func TestBridgeReportProtocol(t *testing.T) {
+	observations := []bridgeObservation{
+		{JobID: "one", Leg: "ingress", Reason: "ok"},
+		{JobID: "two", Leg: "direct_node", Reason: "control_unhealthy"},
+	}
+	for _, tc := range []struct {
+		name    string
+		batch   bool
+		reply   string
+		wantErr bool
+	}{
+		{"legacy", false, `{"accepted":true}`, false},
+		{"batch with expired lease", true, `{"accepted":1}`, false},
+		{"replayed batch", true, `{"accepted":0}`, false},
+		{"invalid acknowledgement", true, `{}`, true},
+		{"impossible count", true, `{"accepted":3}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []bridgeObservation
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				var data struct {
+					bridgeObservation
+					AgentID string              `json:"agent_id"`
+					Results []bridgeObservation `json:"results"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&data); err != nil || data.AgentID != "edge" {
+					t.Errorf("bad report: %+v, %v", data, err)
+				}
+				if tc.batch {
+					if r.URL.Path != "/api/bridge/results" || data.JobID != "" {
+						t.Errorf("unexpected batch submission: %s %+v", r.URL.Path, data)
+					}
+					got = append(got, data.Results...)
+				} else {
+					if r.URL.Path != "/api/bridge/result" || data.Results != nil {
+						t.Errorf("unexpected legacy submission: %s %+v", r.URL.Path, data)
+					}
+					got = append(got, data.bridgeObservation)
+				}
+				_, _ = w.Write([]byte(tc.reply))
+			}))
+			settings := sampleSettings()
+			settings.AllowInsecureHTTP, settings.ControlPlaneURL, settings.AgentID = true, server.URL, "edge"
+			a, err := New(settings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = a.reportBridgeObservations(t.Context(), observations, tc.batch)
+			server.Close()
+			if (err != nil) != tc.wantErr || !slices.Equal(got, observations) || tc.batch && calls != 1 || !tc.batch && calls != len(observations) {
+				t.Fatalf("reports=%+v calls=%d error=%v", got, calls, err)
+			}
+		})
+	}
+}
+
 func TestBridgeWorkerRejectsMismatchedLeg(t *testing.T) {
 	for _, tc := range []struct{ roleLeg, jobLeg string }{
 		{"upstream", "direct_node"}, {"ingress", "upstream"}, {"ingress", "unknown"},
@@ -122,7 +181,7 @@ func TestBridgeWorkerRejectsMismatchedLeg(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := (&Agent{}).runBridgeJobs(context.Background(), tc.roleLeg, raw); got != ErrBackendProtocol {
+		if got := (&Agent{}).runBridgeJobs(context.Background(), tc.roleLeg, raw, false); got != ErrBackendProtocol {
 			t.Fatalf("%+v: %v", tc, got)
 		}
 	}
