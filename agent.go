@@ -270,18 +270,50 @@ func stopProcess(cmd *exec.Cmd, done <-chan struct{}) {
 	}
 }
 
+// portReservations keeps concurrent probes from handing the same loopback port
+// to two Xray processes. The kernel may return a port that another probe has
+// just released but whose Xray has not bound it yet; the readiness dial would
+// then succeed against the wrong process.
+type portReservations struct {
+	mu    sync.Mutex
+	inUse map[int]bool
+}
+
+var probePorts = &portReservations{inUse: map[int]bool{}}
+
+func (p *portReservations) reserve() (int, func(), error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for range 32 {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return 0, nil, err
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		listener.Close()
+		if p.inUse[port] {
+			continue
+		}
+		p.inUse[port] = true
+		return port, func() {
+			p.mu.Lock()
+			delete(p.inUse, port)
+			p.mu.Unlock()
+		}, nil
+	}
+	return 0, nil, errors.New("no free loopback port")
+}
+
 func (a *Agent) probe(parent context.Context, job Job) Result {
-	started := time.Now()
 	failure := func(reason string) Result { return Result{JobID: job.JobID, Error: &reason} }
 	if err := job.Validate(); err != nil {
 		return failure("invalid_job")
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	port, release, err := probePorts.reserve()
 	if err != nil {
 		return failure("xray_start_failed")
 	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	listener.Close()
+	defer release()
 	path, cleanup, err := configFile(job, port)
 	if err != nil {
 		return failure("xray_start_failed")
@@ -325,8 +357,10 @@ func (a *Agent) probe(parent context.Context, job Job) Result {
 	if !ready {
 		return failure("xray_start_failed")
 	}
+	// Latency covers the tunnelled request only, not Xray start-up.
+	tunnelStarted := time.Now()
 	if a.tunnelRequests(ctx, port) {
-		ms := math.Round(float64(time.Since(started).Microseconds())/100) / 10
+		ms := math.Round(float64(time.Since(tunnelStarted).Microseconds())/100) / 10
 		return Result{JobID: job.JobID, OK: true, LatencyMS: &ms}
 	}
 	if ctx.Err() != nil {
